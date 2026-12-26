@@ -746,6 +746,8 @@ html .d-head h2,
 html .arbeit .d-head h2,
 html .gring b{font-weight:400;letter-spacing:-.02em;font-variation-settings:normal}
 html .as-karte.kopf::before{display:none}
+/* Statusnamen am Handy ganz zeigen, „abgeschlossen“ passt sonst nicht */
+@media (max-width:560px){html .arbeit .step{padding-left:0;padding-right:0}html .arbeit .step em{font-size:10px;letter-spacing:-.02em;overflow:visible;text-overflow:clip}}
 /* ═══ Ende Werkbank-Leitstand ═══ */
 </style>
 <!-- Himmel im Kopfband, eine Quelle für Kontor und alle Werkzeuge -->
@@ -1973,7 +1975,7 @@ const dat  = new Intl.DateTimeFormat('de-DE', { day:'2-digit', month:'2-digit', 
 const datK = new Intl.DateTimeFormat('de-DE', { day:'2-digit', month:'short' });
 const uhr  = new Intl.DateTimeFormat('de-DE', { hour:'2-digit', minute:'2-digit' });
 const fmtDate = s => { if (!s) return null; const d = new Date(String(s).length <= 10 ? s + 'T00:00:00' : s); return isNaN(d) ? null : dat.format(d); };
-const iso   = d => new Date(d).toISOString().slice(0,10);
+const iso   = d => { const x = new Date(d); return new Date(x.getTime() - x.getTimezoneOffset()*60000).toISOString().slice(0,10); };   // Ortszeit
 const heute = () => iso(Date.now());
 const tage  = (a, b) => Math.round((new Date(a) - new Date(b)) / 86400000);
 const STATUS = ['geplant','aktiv','pausiert','abgeschlossen','abgerechnet'];
@@ -2073,6 +2075,15 @@ function normStore(raw){
 const inh = id => (store.inhalte[id] = store.inhalte[id] || { todos:[], meilensteine:[], ereignisse:[] });
 
 /* ── Datei lesen/schreiben ── */
+/* Nur eigene Sicherungen annehmen: eine fremde Datei gälte sonst als leerer Bestand */
+function eigeneDatei(raw, name){
+  if (raw && typeof raw === 'object' && raw.inhalte && typeof raw.inhalte === 'object') return raw;
+  throw new Error('„' + name + '“ ist keine Sicherung aus dem Auftragsstatus. Es wurde nichts geändert.');
+}
+const dateiFehler = (e, sonst) => toast(e && /^„/.test(e.message) ? e.message : sonst);
+/* Umfang des Bestands für Rückfragen vor dem Ersetzen */
+const umfang = d => Object.values(d.inhalte).reduce((n, v) => n + v.todos.length + v.meilensteine.length + v.ereignisse.length, 0) + d.auftraege.length;
+const umfangTxt = d => umfang(d) + ' Einträge';
 async function readHandle(h){ const txt = await (await h.getFile()).text(); return txt.trim() ? JSON.parse(txt) : structuredClone(LEER); }
 async function writeHandle(h, payload){
   const w = await h.createWritable();
@@ -2101,9 +2112,16 @@ function save({ immediate = false } = {}){
 async function attach(h, { load = true } = {}){
   const p = await h.queryPermission({ mode:'readwrite' });
   if (p !== 'granted' && await h.requestPermission({ mode:'readwrite' }) !== 'granted') return false;
+  let neuD = null;
+  if (load) {
+    neuD = normStore(eigeneDatei(await readHandle(h), h.name));
+    const inhalt = d => JSON.stringify([d.inhalte, d.auftraege, d.status]);
+    if (umfang(store) && inhalt(neuD) !== inhalt(store)
+      && !confirm('Die Datei „' + h.name + '“ (' + umfangTxt(neuD) + ') ersetzt den aktuellen Bestand (' + umfangTxt(store) + '). Fortfahren?')) return false;
+  }
   ownHandle = h; ownReady = true;
   await idb.set('wb-auftragsstatus', 'handle', h);
-  if (load) { store = normStore(await readHandle(h)); spiegeln(); }
+  if (neuD) { store = neuD; spiegeln(); }
   chipIdle();
   return true;
 }
@@ -2112,7 +2130,7 @@ async function fsOpen(){
   try {
     const [h] = await showOpenFilePicker({ multiple:false, types:[{ description:'Auftragsstatus (JSON)', accept:{ 'application/json':['.json'] } }] });
     if (await attach(h)) { uebernehmeZeitCfg(); neu(); srcDlg(); toast('Verbunden mit ' + h.name); }
-  } catch(e){ if (e.name !== 'AbortError') toast('Datei konnte nicht geöffnet werden.'); }
+  } catch(e){ if (e.name !== 'AbortError') dateiFehler(e, 'Datei konnte nicht geöffnet werden.'); }
 }
 async function fsNew(){
   if (!FSA) { toast('Dieser Browser kann keine Datei anlegen – bitte Export verwenden.'); return; }
@@ -2507,7 +2525,7 @@ const tagPlus = (d, n) => { const x = new Date(d + 'T12:00:00'); x.setDate(x.get
   return x.getFullYear() + '-' + String(x.getMonth() + 1).padStart(2, '0') + '-' + String(x.getDate()).padStart(2, '0'); };
 function beginnAus(prio, basis, faellig){
   let b = tagPlus(basis, PRIO_TAGE[prioN(prio)]);
-  if (faellig && faellig < b) b = faellig < basis ? basis : faellig;
+  if (faellig && faellig < b) b = faellig;   // auch in der Vergangenheit: der Beginn liegt nie nach der Fälligkeit
   return b;
 }
 const beginnVon = t => (t.beginn && /^\d{4}-\d{2}-\d{2}$/.test(t.beginn)) ? t.beginn
@@ -3373,11 +3391,11 @@ $('#fsImport').addEventListener('click', () => { $('#dlgSrc').close(); $('#ownIn
 $('#ownInput').addEventListener('change', async e => {
   const f = e.target.files && e.target.files[0]; if (!f) return;
   try {
-    const d = normStore(JSON.parse(await f.text()));
-    if (!confirm('Import ersetzt den aktuellen Bestand durch den aus „' + f.name + '“. Fortfahren?')) return;
+    const d = normStore(eigeneDatei(JSON.parse(await f.text()), f.name));
+    if (!confirm('Import ersetzt den aktuellen Bestand (' + umfangTxt(store) + ') durch den aus „' + f.name + '“ (' + umfangTxt(d) + '). Fortfahren?')) return;
     store = d; selId = null; await save({ immediate:true }); ladeZeit(); neu();
     toast('Importiert aus ' + f.name);
-  } catch(err){ toast('Datei konnte nicht gelesen werden.'); }
+  } catch(err){ dateiFehler(err, 'Datei konnte nicht gelesen werden.'); }
   finally { e.target.value = ''; }
 });
 $('#mirrorSt').addEventListener('change', e => { store.spiegelStatus = e.target.checked; save(); });
@@ -3442,6 +3460,10 @@ $('#themeBtn').addEventListener('click', () => {
 $('meta[name="theme-color"]').content = root.getAttribute('data-theme') === 'light' ? '#EEF1F6' : '#06090E';
 $('#yr').textContent = new Date().getFullYear();
 addEventListener('beforeunload', e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } });
+/* Wegwischen am Handy: nicht auf den Zeitgeber warten */
+const sofort = () => { if (dirty) { clearTimeout(saveT); save({ immediate:true }); } };
+addEventListener('pagehide', sofort);
+document.addEventListener('visibilitychange', () => { if (document.hidden) sofort(); });
 
 /* Seit 21.11.2026: #a=<id> öffnet diesen Auftrag (Sprung aus dem Auftragsbuch). */
 function hashWahl(){
